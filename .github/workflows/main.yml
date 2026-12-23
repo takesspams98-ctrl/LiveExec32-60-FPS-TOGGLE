@@ -1,0 +1,172 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+
+static NSString *const kLC32Unlock60FPSKey = @"LC32Unlock60FPS_Enabled";
+
+static BOOL LC32Is60FPSEnabled(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kLC32Unlock60FPSKey];
+}
+
+#pragma mark - 1. Frame Rate Hooks (CADisplayLink & NSTimer)
+
+static IMP orig_setFrameInterval = NULL;
+static void hooked_setFrameInterval(id self, SEL _cmd, NSInteger frameInterval) {
+    if (LC32Is60FPSEnabled() && frameInterval >= 2) {
+        frameInterval = 1; // Force 60 FPS
+    }
+    ((void (*)(id, SEL, NSInteger))orig_setFrameInterval)(self, _cmd, frameInterval);
+}
+
+static IMP orig_setPreferredFramesPerSecond = NULL;
+static void hooked_setPreferredFramesPerSecond(id self, SEL _cmd, NSInteger fps) {
+    if (LC32Is60FPSEnabled() && fps > 0 && fps < 60) {
+        fps = 60;
+    }
+    ((void (*)(id, SEL, NSInteger))orig_setPreferredFramesPerSecond)(self, _cmd, fps);
+}
+
+static IMP orig_scheduledTimer = NULL;
+static NSTimer *hooked_scheduledTimer(id self, SEL _cmd, NSTimeInterval ti, id target, SEL selector, id userInfo, BOOL repeats) {
+    if (LC32Is60FPSEnabled() && repeats && ti >= 0.031 && ti <= 0.035) {
+        ti = 1.0 / 60.0; // Convert ~30 FPS loop timer to 60 FPS
+    }
+    return ((NSTimer *(*)(id, SEL, NSTimeInterval, id, SEL, id, BOOL))orig_scheduledTimer)(self, _cmd, ti, target, selector, userInfo, repeats);
+}
+
+static IMP orig_timerWithTimeInterval = NULL;
+static NSTimer *hooked_timerWithTimeInterval(id self, SEL _cmd, NSTimeInterval ti, id target, SEL selector, id userInfo, BOOL repeats) {
+    if (LC32Is60FPSEnabled() && repeats && ti >= 0.031 && ti <= 0.035) {
+        ti = 1.0 / 60.0;
+    }
+    return ((NSTimer *(*)(id, SEL, NSTimeInterval, id, SEL, id, BOOL))orig_timerWithTimeInterval)(self, _cmd, ti, target, selector, userInfo, repeats);
+}
+
+#pragma mark - 2. All-in-One Floating UI Toggle Overlay
+
+@interface LC32FPSToggleOverlay : NSObject
+@property (nonatomic, strong) UIWindow *overlayWindow;
+@property (nonatomic, strong) UIButton *toggleButton;
++ (instancetype)sharedInstance;
+- (void)setupOverlay;
+@end
+
+@implementation LC32FPSToggleOverlay
+
++ (instancetype)sharedInstance {
+    static LC32FPSToggleOverlay *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[LC32FPSToggleOverlay alloc] init];
+    });
+    return instance;
+}
+
+- (void)setupOverlay {
+    if (self.overlayWindow) return;
+
+    UIWindowScene *activeScene = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState == UISceneActivationStateForegroundActive) {
+            activeScene = (UIWindowScene *)scene;
+            break;
+        }
+    }
+
+    CGRect pillFrame = CGRectMake(20, 44, 118, 34);
+    if (activeScene) {
+        self.overlayWindow = [[UIWindow alloc] initWithWindowScene:activeScene];
+    } else {
+        self.overlayWindow = [[UIWindow alloc] initWithFrame:pillFrame];
+    }
+    self.overlayWindow.frame = pillFrame;
+    self.overlayWindow.windowLevel = UIWindowLevelAlert + 100;
+    self.overlayWindow.backgroundColor = [UIColor clearColor];
+
+    UIViewController *rootVC = [[UIViewController alloc] init];
+    rootVC.view.backgroundColor = [UIColor clearColor];
+    self.overlayWindow.rootViewController = rootVC;
+
+    self.toggleButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.toggleButton.frame = CGRectMake(0, 0, 118, 34);
+    self.toggleButton.layer.cornerRadius = 17.0;
+    self.toggleButton.layer.borderWidth = 1.0;
+    self.toggleButton.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.3].CGColor;
+    self.toggleButton.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    [self.toggleButton addTarget:self action:@selector(toggleTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
+    [self.overlayWindow addGestureRecognizer:pan];
+
+    [rootVC.view addSubview:self.toggleButton];
+    [self updateButtonAppearance];
+
+    self.overlayWindow.hidden = NO;
+}
+
+- (void)updateButtonAppearance {
+    BOOL enabled = LC32Is60FPSEnabled();
+    if (enabled) {
+        [self.toggleButton setTitle:@"60 FPS: ON" forState:UIControlStateNormal];
+        [self.toggleButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        self.toggleButton.backgroundColor = [UIColor colorWithRed:0.15 green:0.72 blue:0.35 alpha:0.88];
+    } else {
+        [self.toggleButton setTitle:@"60 FPS: OFF" forState:UIControlStateNormal];
+        [self.toggleButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        self.toggleButton.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.78];
+    }
+}
+
+- (void)toggleTapped {
+    BOOL newState = !LC32Is60FPSEnabled();
+    [[NSUserDefaults standardUserDefaults] setBool:newState forKey:kLC32Unlock60FPSKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self updateButtonAppearance];
+}
+
+- (void)handleDrag:(UIPanGestureRecognizer *)pan {
+    CGPoint translation = [pan translationInView:self.overlayWindow];
+    CGRect frame = self.overlayWindow.frame;
+    frame.origin.x += translation.x;
+    frame.origin.y += translation.y;
+    self.overlayWindow.frame = frame;
+    [pan setTranslation:CGPointZero inView:self.overlayWindow];
+}
+
+@end
+
+#pragma mark - 3. Automatic Initialization
+
+__attribute__((constructor))
+static void LC32InitAllInOneFPS(void) {
+    // Install CADisplayLink hooks
+    Class displayLinkClass = [CADisplayLink class];
+    Method mInterval = class_getInstanceMethod(displayLinkClass, @selector(setFrameInterval:));
+    if (mInterval) {
+        orig_setFrameInterval = method_setImplementation(mInterval, (IMP)hooked_setFrameInterval);
+    }
+    Method mPreferredFPS = class_getInstanceMethod(displayLinkClass, @selector(setPreferredFramesPerSecond:));
+    if (mPreferredFPS) {
+        orig_setPreferredFramesPerSecond = method_setImplementation(mPreferredFPS, (IMP)hooked_setPreferredFramesPerSecond);
+    }
+
+    // Install NSTimer hooks
+    Class timerMetaClass = objc_getMetaClass("NSTimer");
+    Method mScheduled = class_getClassMethod(timerMetaClass, @selector(scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:));
+    if (mScheduled) {
+        orig_scheduledTimer = method_setImplementation(mScheduled, (IMP)hooked_scheduledTimer);
+    }
+    Method mTimer = class_getClassMethod(timerMetaClass, @selector(timerWithTimeInterval:target:selector:userInfo:repeats:));
+    if (mTimer) {
+        orig_timerWithTimeInterval = method_setImplementation(mTimer, (IMP)hooked_timerWithTimeInterval);
+    }
+
+    // Spawn the floating draggable UI toggle pill once the app finishes launching
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        [[LC32FPSToggleOverlay sharedInstance] setupOverlay];
+    }];
+}
